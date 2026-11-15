@@ -32,6 +32,7 @@ import '../sync/outbox_conflict_resolver.dart'
 import '../sync/sync_engine.dart';
 import 'bulk_download.dart';
 import 'file_transfer.dart';
+import 'upload_source.dart';
 import '../../core/util/user_facing_error.dart';
 import '../../core/localization/user_text.dart';
 
@@ -189,11 +190,17 @@ final class FileUploadBatchResult {
     required this.succeeded,
     required this.failed,
     this.successfulPaths = const [],
+    this.cleanedPaths = const {},
   });
 
   final int succeeded;
   final int failed;
   final List<String> successfulPaths;
+
+  /// The successful paths that were stored as a cleaned copy (photo
+  /// metadata removed), so the local file no longer matches what the server
+  /// holds and must not stand in for it, e.g. in the sync folder.
+  final Set<String> cleanedPaths;
   int get total => succeeded + failed;
 }
 
@@ -251,17 +258,22 @@ final class FilesController extends ChangeNotifier {
   /// [localSyncFolderRoot] returns the selected sync folder as a filesystem
   /// path (Windows); a preview of a file already mirrored there and
   /// unchanged since is then read from disk instead of the network.
+  /// [uploadPreparer] decides what is encrypted for a selected local file,
+  /// e.g. a copy without photo metadata; by default the file itself.
   FilesController({
     required ServerConnectionController serverConnection,
     required VaultKeyStore vaultKeyStore,
     required SyncEngine syncEngine,
     Future<Uint8List> Function(Uint8List image)? thumbnailer,
     String? Function()? localSyncFolderRoot,
+    UploadSourcePreparer uploadPreparer =
+        const PassthroughUploadSourcePreparer(),
   }) : _serverConnection = serverConnection,
        _vaultKeyStore = vaultKeyStore,
        _syncEngine = syncEngine,
        _thumbnailer = thumbnailer,
-       _localSyncFolderRoot = localSyncFolderRoot {
+       _localSyncFolderRoot = localSyncFolderRoot,
+       _uploadPreparer = uploadPreparer {
     _syncEngine.addListener(_onSyncEngineChanged);
   }
 
@@ -270,6 +282,7 @@ final class FilesController extends ChangeNotifier {
   final SyncEngine _syncEngine;
   final Future<Uint8List> Function(Uint8List image)? _thumbnailer;
   final String? Function()? _localSyncFolderRoot;
+  final UploadSourcePreparer _uploadPreparer;
   final MetadataCipher _metadataCipher = MetadataCipher();
   static const int _maxImagePreviewSourceSize = 12 * 1024 * 1024;
   static const int _imagePreviewCacheBudgetBytes = 64 * 1024 * 1024;
@@ -1101,6 +1114,7 @@ final class FilesController extends ChangeNotifier {
     var succeeded = 0;
     var failed = 0;
     final successfulPaths = <String>[];
+    final cleanedPaths = <String>{};
     final ctx = await _requireContext();
     if (ctx == null) {
       return FileUploadBatchResult(succeeded: 0, failed: uniquePaths.length);
@@ -1114,7 +1128,7 @@ final class FilesController extends ChangeNotifier {
           break;
         }
         try {
-          await _uploadFileToParent(
+          final cleaned = await _uploadFileToParent(
             localPath: uniquePaths[index],
             fileName: fileNames[uniquePaths[index]],
             ctx: ctx,
@@ -1124,6 +1138,7 @@ final class FilesController extends ChangeNotifier {
           );
           succeeded++;
           successfulPaths.add(uniquePaths[index]);
+          if (cleaned) cleanedPaths.add(uniquePaths[index]);
         } catch (e) {
           // Continue so a single unreadable or oversized dropped file does
           // not prevent the rest of the selection from being backed up.
@@ -1137,6 +1152,7 @@ final class FilesController extends ChangeNotifier {
         succeeded: succeeded,
         failed: failed,
         successfulPaths: List.unmodifiable(successfulPaths),
+        cleanedPaths: Set.unmodifiable(cleanedPaths),
       );
     } finally {
       ctx.dispose();
@@ -1288,15 +1304,17 @@ final class FilesController extends ChangeNotifier {
     ru: files ? 'Файлов: $count' : 'Элементов: $count',
   );
 
-  Future<void> _uploadFileToParent({
+  /// Uploads one file as a new node. Returns true when what was stored is a
+  /// cleaned copy rather than [localPath] itself (see [_uploadPreparer]).
+  Future<bool> _uploadFileToParent({
     required String localPath,
     String? fileName,
     required _UploadContext ctx,
     required String? parentId,
     required void Function(double progress) onProgress,
   }) async {
-    final file = File(localPath);
-    if (!await file.exists()) {
+    final source = File(localPath);
+    if (!await source.exists()) {
       throw FormatException(
         UserText.of(
           en: 'The selected item is no longer a readable file.',
@@ -1304,6 +1322,28 @@ final class FilesController extends ChangeNotifier {
         ),
       );
     }
+    final prepared = await _uploadPreparer.prepare(source);
+    try {
+      await _uploadPreparedFileToParent(
+        file: prepared.file,
+        fileName: fileName ?? basenameOfLocalPath(localPath),
+        ctx: ctx,
+        parentId: parentId,
+        onProgress: onProgress,
+      );
+      return prepared.isCopy;
+    } finally {
+      await prepared.release();
+    }
+  }
+
+  Future<void> _uploadPreparedFileToParent({
+    required File file,
+    required String fileName,
+    required _UploadContext ctx,
+    required String? parentId,
+    required void Function(double progress) onProgress,
+  }) async {
     final plaintextLength = await file.length();
     if (plaintextLength > homeBoxMaxPlaintextFileSize) {
       throw FormatException(
@@ -1313,7 +1353,6 @@ final class FilesController extends ChangeNotifier {
         ),
       );
     }
-    fileName ??= basenameOfLocalPath(localPath);
     final plaintextHash = await plaintextFileSha256(file);
 
     final nodeId = generateUuidV4();
@@ -1401,29 +1440,48 @@ final class FilesController extends ChangeNotifier {
   /// metadata in one server transaction. A concurrent mutation therefore
   /// fails before either value changes instead of leaving mismatched content
   /// and integrity metadata.
-  Future<bool> replaceFileContent(FileEntry entry, String localPath) async {
-    if (entry.isDirectory) return false;
+  Future<bool> replaceFileContent(FileEntry entry, String localPath) async =>
+      (await replaceFileContentWithResult(entry, localPath)).failed == 0;
+
+  /// Like [replaceFileContent], also telling whether the new version is a
+  /// cleaned copy of [localPath] ([FileUploadBatchResult.cleanedPaths]).
+  Future<FileUploadBatchResult> replaceFileContentWithResult(
+    FileEntry entry,
+    String localPath,
+  ) async {
+    const failed = FileUploadBatchResult(succeeded: 0, failed: 1);
+    if (entry.isDirectory) return failed;
     return _runTransfer(
       FileTransferDirection.upload,
-      () => _replaceFileContent(entry, localPath),
+      () => _replaceFileContent(entry, localPath, prepare: true),
       label: entry.name,
-      succeeded: (ok) => ok,
-      whenCancelled: () => false,
+      succeeded: (result) => result.failed == 0,
+      whenCancelled: () => failed,
       retry: (_) =>
-          () => replaceFileContent(entry, localPath),
+          () => replaceFileContentWithResult(entry, localPath),
     );
   }
 
-  Future<bool> _replaceFileContent(
+  /// [prepare] passes [localPath] through [_uploadPreparer] first; a restored
+  /// version is re-uploaded byte for byte instead.
+  Future<FileUploadBatchResult> _replaceFileContent(
     FileEntry entry,
     String localPath, {
+    required bool prepare,
     void Function(double progress)? onProgress,
   }) async {
     _UploadContext? ctx;
+    PreparedUploadSource? prepared;
     try {
       ctx = await _requireContext();
-      if (ctx == null) return false;
-      final file = File(localPath);
+      if (ctx == null) {
+        return const FileUploadBatchResult(succeeded: 0, failed: 1);
+      }
+      final source = File(localPath);
+      prepared = prepare
+          ? await _uploadPreparer.prepare(source)
+          : PreparedUploadSource.original(source);
+      final file = prepared.file;
       final plaintextLength = await file.length();
       if (plaintextLength > homeBoxMaxPlaintextFileSize) {
         throw FormatException(
@@ -1468,15 +1526,21 @@ final class FilesController extends ChangeNotifier {
       _upsertFromServer(uploadedNode);
 
       await refresh();
-      return true;
+      return FileUploadBatchResult(
+        succeeded: 1,
+        failed: 0,
+        successfulPaths: [localPath],
+        cleanedPaths: prepared.isCopy ? {localPath} : const {},
+      );
     } catch (e) {
       // Broad on purpose: StateError/ArgumentError (thrown by this class's
       // own checks) do not extend Exception, so `on Exception` would miss
       // them and crash instead of surfacing errorMessage.
       _errorMessage = describeError(e);
       notifyListeners();
-      return false;
+      return const FileUploadBatchResult(succeeded: 0, failed: 1);
     } finally {
+      await prepared?.release();
       ctx?.dispose();
     }
   }
@@ -1783,11 +1847,13 @@ final class FilesController extends ChangeNotifier {
           // The newest cached node and its own metadata, so a rename synced
           // since the dialog opened is kept instead of reverted by the upload.
           final latest = await _latestEntry(entry);
-          return await _replaceFileContent(
+          final result = await _replaceFileContent(
             latest,
             restoredPath,
+            prepare: false,
             onProgress: (progress) => _setProgress(0.5 + progress / 2),
           );
+          return result.failed == 0;
         } finally {
           try {
             await workDirectory?.delete(recursive: true);

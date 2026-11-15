@@ -1,12 +1,14 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart' show SwitchListTile;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:homebox_client/core/e2ee/device_identity.dart';
 import 'package:homebox_client/core/e2ee/vault_key_store.dart';
 import 'package:homebox_client/core/localization/app_locale_controller.dart';
 import 'package:homebox_client/core/platform/app_lock_preferences.dart';
+import 'package:homebox_client/core/platform/upload_privacy_preferences.dart';
 import 'package:homebox_client/core/platform/biometric_authenticator.dart';
 import 'package:homebox_client/core/transport/pinned_server_store.dart';
 import 'package:homebox_client/features/server/server_connection_controller.dart';
@@ -168,6 +170,29 @@ void main() {
     expect(find.byTooltip(_vaultLockedTooltip), findsOneWidget);
   });
 
+  testWidgets('Settings removes photo metadata by default and can stop', (
+    tester,
+  ) async {
+    final storage = _MemoryUploadPrivacyStorage();
+    final privacy = UploadPrivacyPreferences(storage);
+    addTearDown(privacy.dispose);
+    await tester.pumpWidget(_testApp(uploadPrivacyPreferences: privacy));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Settings'));
+    await tester.pumpAndSettle();
+    final toggle = find.widgetWithText(SwitchListTile, 'Remove photo metadata');
+    await tester.scrollUntilVisible(toggle, 200);
+    expect(tester.widget<SwitchListTile>(toggle).value, isTrue);
+
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+
+    expect(tester.widget<SwitchListTile>(toggle).value, isFalse);
+    expect(privacy.stripPhotoMetadata, isFalse);
+    expect(storage.value, 'false');
+  });
+
   testWidgets(
     'Android keeps content hidden until biometrics pass at launch, and does not re-lock in the background',
     (tester) async {
@@ -303,6 +328,7 @@ HomeBoxApp _testApp({
   BiometricAuthenticator? biometricAuthenticator,
   AppLocaleController? localeController,
   AppLockPreferences? appLockPreferences,
+  UploadPrivacyPreferences? uploadPrivacyPreferences,
   DateTime Function()? clock,
 }) {
   final deviceIdentityStore = DeviceIdentityStore(
@@ -325,6 +351,9 @@ HomeBoxApp _testApp({
     localeController: localeController,
     appLockPreferences:
         appLockPreferences ?? AppLockPreferences(_MemoryLockStorage()),
+    uploadPrivacyPreferences:
+        uploadPrivacyPreferences ??
+        UploadPrivacyPreferences(_MemoryUploadPrivacyStorage()),
     clock: clock,
   );
 }
@@ -337,6 +366,16 @@ final class _MemoryLockStorage implements AppLockStorage {
 
   @override
   Future<void> write(String key, String value) async => values[key] = value;
+}
+
+final class _MemoryUploadPrivacyStorage implements UploadPrivacyStorage {
+  String? value;
+
+  @override
+  Future<String?> read() async => value;
+
+  @override
+  Future<void> write(String value) async => this.value = value;
 }
 
 final class _MemoryLanguageStorage implements AppLanguageStorage {

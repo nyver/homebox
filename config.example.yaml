@@ -4,6 +4,8 @@
 # Android sync-folder edits are uploaded as ordinary encrypted file versions; no option either.
 # Family Vault sharing (per-folder keys, READ and READ_WRITE shares, key rotation) needs no
 # server-side option either: the server only stores client-wrapped folder keys and envelopes.
+# Photo metadata removal (EXIF/GPS/XMP) is a client setting applied before encryption; the
+# server never sees plaintext, so there is no server-side option for it.
 server:
   host: "0.0.0.0"
   port: 8787

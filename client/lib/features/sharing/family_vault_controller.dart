@@ -15,6 +15,7 @@ import '../../core/e2ee/vault_key_store.dart';
 import '../../core/storage/node_cache.dart';
 import '../../core/transport/homebox_api_client.dart' as transport;
 import '../../core/util/user_facing_error.dart';
+import '../files/upload_source.dart';
 import '../server/server_connection_controller.dart';
 import '../sync/sync_engine.dart';
 import 'key_scopes.dart';
@@ -103,10 +104,13 @@ final class FamilyVaultController extends ChangeNotifier {
     required VaultKeyStore vaultKeyStore,
     required DeviceIdentityStore deviceIdentityStore,
     required SyncEngine syncEngine,
+    UploadSourcePreparer uploadPreparer =
+        const PassthroughUploadSourcePreparer(),
   }) : _serverConnection = serverConnection,
        _vaultKeyStore = vaultKeyStore,
        _deviceIdentityStore = deviceIdentityStore,
        _syncEngine = syncEngine,
+       _uploadPreparer = uploadPreparer,
        _reconciler = SharedScopeReconciler(syncEngine: syncEngine) {
     _syncEngine.addListener(_onSyncEngineChanged);
   }
@@ -115,6 +119,9 @@ final class FamilyVaultController extends ChangeNotifier {
   final VaultKeyStore _vaultKeyStore;
   final DeviceIdentityStore _deviceIdentityStore;
   final SyncEngine _syncEngine;
+
+  /// Handed to every [SharedFolderBrowser] this opens.
+  final UploadSourcePreparer _uploadPreparer;
   final SharedScopeReconciler _reconciler;
   final FamilyShareKeyCipher _shareCipher = FamilyShareKeyCipher();
 
@@ -512,6 +519,7 @@ final class FamilyVaultController extends ChangeNotifier {
         share: view.share,
         rootName: view.folderName ?? 'Shared folder',
         keys: keys,
+        uploadPreparer: _uploadPreparer,
       );
     } catch (e) {
       _fail(describeError(e));

@@ -21,6 +21,7 @@ import 'core/platform/android_file_saver.dart';
 import 'core/platform/android_file_sharer.dart';
 import 'core/platform/android_sync_folder.dart';
 import 'core/platform/app_lock_preferences.dart';
+import 'core/platform/upload_privacy_preferences.dart';
 import 'core/platform/biometric_authenticator.dart';
 import 'core/platform/camera_photo_picker.dart';
 import 'core/platform/windows_autostart.dart';
@@ -36,6 +37,7 @@ import 'features/files/download_notification_controller.dart';
 import 'features/files/files_controller.dart';
 import 'features/files/image_thumbnail.dart';
 import 'features/files/unique_name.dart';
+import 'features/files/upload_source.dart';
 import 'features/server/server_connection_controller.dart';
 import 'features/sharing/family_invite.dart';
 import 'features/sharing/family_vault_controller.dart';
@@ -79,6 +81,7 @@ class HomeBoxApp extends StatefulWidget {
     this.localeController,
     this.themeController,
     this.appLockPreferences,
+    this.uploadPrivacyPreferences,
     this.clock,
   });
 
@@ -94,6 +97,7 @@ class HomeBoxApp extends StatefulWidget {
   final AppLocaleController? localeController;
   final AppThemeController? themeController;
   final AppLockPreferences? appLockPreferences;
+  final UploadPrivacyPreferences? uploadPrivacyPreferences;
 
   /// The time source for auto-lock; overridable for tests.
   final DateTime Function()? clock;
@@ -163,6 +167,7 @@ class _HomeBoxAppState extends State<HomeBoxApp> {
         localeController: _localeController,
         themeController: _themeController,
         appLockPreferences: widget.appLockPreferences,
+        uploadPrivacyPreferences: widget.uploadPrivacyPreferences,
         clock: widget.clock,
       ),
     ),
@@ -275,6 +280,7 @@ class HomeBoxDesktopPage extends StatefulWidget {
     this.localeController,
     this.themeController,
     this.appLockPreferences,
+    this.uploadPrivacyPreferences,
     this.clock,
   });
 
@@ -294,6 +300,7 @@ class HomeBoxDesktopPage extends StatefulWidget {
   final AppLocaleController? localeController;
   final AppThemeController? themeController;
   final AppLockPreferences? appLockPreferences;
+  final UploadPrivacyPreferences? uploadPrivacyPreferences;
   final DateTime Function()? clock;
 
   @override
@@ -323,6 +330,8 @@ class _HomeBoxDesktopPageState extends State<HomeBoxDesktopPage>
   late final bool _ownsThemeController;
   BiometricAuthenticator? _biometricAuthenticator;
   late final AppLockPreferences _appLock;
+  late final UploadPrivacyPreferences _uploadPrivacy;
+  late final UploadSourcePreparer _uploadPreparer;
   late final DateTime Function() _clock;
 
   /// When the app last left the foreground while unlocked; see
@@ -406,6 +415,14 @@ class _HomeBoxDesktopPageState extends State<HomeBoxDesktopPage>
     _themeController = widget.themeController ?? AppThemeController();
     if (_ownsThemeController) unawaited(_themeController.initialize());
     _appLock = widget.appLockPreferences ?? AppLockPreferences();
+    _uploadPrivacy =
+        widget.uploadPrivacyPreferences ?? UploadPrivacyPreferences();
+    if (widget.uploadPrivacyPreferences == null) {
+      unawaited(_uploadPrivacy.initialize());
+    }
+    _uploadPreparer = PhotoMetadataUploadSourcePreparer(
+      enabled: () => _uploadPrivacy.stripPhotoMetadata,
+    );
     _clock = widget.clock ?? DateTime.now;
     if (supportsBiometricAppLock(defaultTargetPlatform)) {
       _biometricAuthenticator =
@@ -595,6 +612,7 @@ class _HomeBoxDesktopPageState extends State<HomeBoxDesktopPage>
           vaultKeyStore: _vaultKeyStore,
           deviceIdentityStore: _deviceIdentityStore,
           syncEngine: engine,
+          uploadPreparer: _uploadPreparer,
         );
         final files = FilesController(
           serverConnection: _serverConnectionController,
@@ -606,6 +624,7 @@ class _HomeBoxDesktopPageState extends State<HomeBoxDesktopPage>
           localSyncFolderRoot: defaultTargetPlatform == TargetPlatform.windows
               ? () => _syncFolder
               : null,
+          uploadPreparer: _uploadPreparer,
         );
         final materializer = SyncFolderMaterializer(
           serverConnection: _serverConnectionController,
@@ -1128,6 +1147,7 @@ class _HomeBoxDesktopPageState extends State<HomeBoxDesktopPage>
     if (_ownsLocaleController) _localeController.dispose();
     if (_ownsThemeController) _themeController.dispose();
     if (widget.appLockPreferences == null) _appLock.dispose();
+    if (widget.uploadPrivacyPreferences == null) _uploadPrivacy.dispose();
     super.dispose();
   }
 
@@ -1340,6 +1360,7 @@ class _HomeBoxDesktopPageState extends State<HomeBoxDesktopPage>
       themeController: _themeController,
       appLock: _biometricAvailable ? _appLock : null,
       onSetAppLockEnabled: _setAppLockEnabled,
+      uploadPrivacy: _uploadPrivacy,
       onPullToRefresh: defaultTargetPlatform == TargetPlatform.android
           ? _refreshFromServer
           : null,

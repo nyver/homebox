@@ -15,6 +15,7 @@ import '../../core/util/local_path.dart';
 import '../../core/util/user_facing_error.dart';
 import '../files/bulk_download.dart';
 import '../files/file_transfer.dart';
+import '../files/upload_source.dart';
 import '../server/server_connection_controller.dart';
 import '../../core/localization/user_text.dart';
 
@@ -34,17 +35,23 @@ final class SharedEntry {
 /// server, and everything is decrypted with the shared folder's key, which
 /// [keys] holds. With READ_WRITE permission the member can also add,
 /// rename, replace, and delete content; it is encrypted with the newest
-/// folder key so every member can read it.
+/// folder key so every member can read it. [uploadPreparer] decides what
+/// is encrypted for a selected local file, e.g. a copy without photo
+/// metadata.
 final class SharedFolderBrowser extends ChangeNotifier {
   SharedFolderBrowser({
     required ServerConnectionController serverConnection,
     required this.share,
     required this.rootName,
     required SharedKeyRing keys,
+    UploadSourcePreparer uploadPreparer =
+        const PassthroughUploadSourcePreparer(),
   }) : _serverConnection = serverConnection,
-       _keys = keys;
+       _keys = keys,
+       _uploadPreparer = uploadPreparer;
 
   final ServerConnectionController _serverConnection;
+  final UploadSourcePreparer _uploadPreparer;
   final transport.FamilyShare share;
   final String rootName;
   final SharedKeyRing _keys;
@@ -463,33 +470,38 @@ final class SharedFolderBrowser extends ChangeNotifier {
         _requireWrite();
         final ctx = await _session();
         if (ctx == null) return false;
-        final file = File(localPath);
-        final length = await file.length();
-        final hash = await plaintextFileSha256(file);
-        final key = await _keys.current(share.nodeId);
-        final metadata = await _encrypt(
-          key,
-          entry.node.id,
-          SensitiveNodeMetadata(
-            fileName: entry.name,
-            mimeType: entry.metadata.mimeType,
-            plaintextSha256: hash,
-            plaintextSize: length,
-          ),
-          MetadataNodeType.file,
-        );
-        await uploadFilePathVersion(
-          api: ctx.api,
-          accessToken: ctx.accessToken,
-          key: key,
-          targetNodeId: entry.node.id,
-          expectedRevision: entry.node.revision,
-          file: file,
-          plaintextLength: length,
-          expectedPlaintextSha256: hash,
-          metadataCiphertext: metadata,
-          onProgress: _setProgress,
-        );
+        final prepared = await _uploadPreparer.prepare(File(localPath));
+        try {
+          final file = prepared.file;
+          final length = await file.length();
+          final hash = await plaintextFileSha256(file);
+          final key = await _keys.current(share.nodeId);
+          final metadata = await _encrypt(
+            key,
+            entry.node.id,
+            SensitiveNodeMetadata(
+              fileName: entry.name,
+              mimeType: entry.metadata.mimeType,
+              plaintextSha256: hash,
+              plaintextSize: length,
+            ),
+            MetadataNodeType.file,
+          );
+          await uploadFilePathVersion(
+            api: ctx.api,
+            accessToken: ctx.accessToken,
+            key: key,
+            targetNodeId: entry.node.id,
+            expectedRevision: entry.node.revision,
+            file: file,
+            plaintextLength: length,
+            expectedPlaintextSha256: hash,
+            metadataCiphertext: metadata,
+            onProgress: _setProgress,
+          );
+        } finally {
+          await prepared.release();
+        }
         await refresh();
         return true;
       });
@@ -566,6 +578,20 @@ final class SharedFolderBrowser extends ChangeNotifier {
   });
 
   Future<void> _uploadNew(
+    _Session ctx,
+    File source,
+    String name,
+    void Function(double progress) onProgress,
+  ) async {
+    final prepared = await _uploadPreparer.prepare(source);
+    try {
+      await _uploadNewPrepared(ctx, prepared.file, name, onProgress);
+    } finally {
+      await prepared.release();
+    }
+  }
+
+  Future<void> _uploadNewPrepared(
     _Session ctx,
     File file,
     String name,

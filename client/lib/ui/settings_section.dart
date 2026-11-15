@@ -12,6 +12,7 @@ class _SettingsSection extends StatelessWidget {
     required this.themeController,
     required this.appLock,
     required this.onSetAppLockEnabled,
+    required this.uploadPrivacy,
   });
 
   final DeviceSetupController deviceSetupController;
@@ -24,6 +25,7 @@ class _SettingsSection extends StatelessWidget {
   final AppThemeController themeController;
   final AppLockPreferences? appLock;
   final Future<void> Function(bool enabled) onSetAppLockEnabled;
+  final UploadPrivacyPreferences uploadPrivacy;
 
   @override
   Widget build(BuildContext context) => _PageFrame(
@@ -74,6 +76,10 @@ class _SettingsSection extends StatelessWidget {
           serverConnectionController: serverConnectionController,
           vaultSetupController: vaultSetupController,
         ),
+        _SettingsGroupHeading(
+          _localized(context, en: 'Privacy', ru: 'Конфиденциальность'),
+        ),
+        _PhotoMetadataCard(preferences: uploadPrivacy),
         _SettingsGroupHeading(
           _localized(context, en: 'Application', ru: 'Приложение'),
         ),
@@ -191,6 +197,49 @@ final class _AppLockCard extends StatelessWidget {
               ),
             ),
         ],
+      ),
+    ),
+  );
+}
+
+/// Whether uploads drop a photo's location, capture time and camera details.
+final class _PhotoMetadataCard extends StatelessWidget {
+  const _PhotoMetadataCard({required this.preferences});
+
+  final UploadPrivacyPreferences preferences;
+
+  @override
+  Widget build(BuildContext context) => AnimatedBuilder(
+    animation: preferences,
+    builder: (context, _) => Card(
+      child: SwitchListTile(
+        secondary: const Icon(Icons.location_off_outlined),
+        title: Text(
+          _localized(
+            context,
+            en: 'Remove photo metadata',
+            ru: 'Удалять метаданные фото',
+          ),
+        ),
+        subtitle: Text(
+          _localized(
+            context,
+            en:
+                'Before uploading a JPEG, PNG or WebP photo, remove where and '
+                'when it was taken and the camera or phone details, so they '
+                'cannot be read by anyone you share it with. The image itself '
+                'is not changed. Files in the sync folder are uploaded as they '
+                'are.',
+            ru:
+                'Перед загрузкой фото JPEG, PNG или WebP удалять место и время '
+                'съёмки и сведения о камере или телефоне, чтобы их не увидел '
+                'никто, с кем вы делитесь фото. Само изображение не меняется. '
+                'Файлы из папки синхронизации загружаются как есть.',
+          ),
+        ),
+        value: preferences.stripPhotoMetadata,
+        onChanged: (value) =>
+            unawaited(preferences.setStripPhotoMetadata(value)),
       ),
     ),
   );

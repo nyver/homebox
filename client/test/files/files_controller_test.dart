@@ -4,11 +4,13 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:homebox_client/core/e2ee/device_identity.dart';
+import 'package:homebox_client/core/media/photo_metadata.dart';
 import 'package:homebox_client/core/e2ee/vault_key_store.dart';
 import 'package:homebox_client/core/e2ee/opaque_id.dart';
 import 'package:homebox_client/core/storage/local_database.dart';
 import 'package:homebox_client/core/transport/pinned_server_store.dart';
 import 'package:homebox_client/features/files/files_controller.dart';
+import 'package:homebox_client/features/files/upload_source.dart';
 import 'package:homebox_client/features/server/server_connection_controller.dart';
 import 'package:homebox_client/features/server/session_store.dart';
 import 'package:homebox_client/features/sync/sync_engine.dart';
@@ -1033,6 +1035,86 @@ void main() {
       reason: 'the current version cannot be restored onto itself',
     );
   });
+
+  test(
+    'photo metadata is removed before encryption, and a restore stays exact',
+    () async {
+      final fakeServer = _FakeServer();
+      final httpServer = await fakeServer.start();
+      addTearDown(() => httpServer.close(force: true));
+      final serverConnection = await _connectedAndSignedIn(httpServer);
+      addTearDown(serverConnection.dispose);
+      final vaultKeyStore = VaultKeyStore(MemoryVaultKeyStorage());
+      final recoverySecret = await vaultKeyStore.createVault(
+        userId: _FakeServer.userId,
+      );
+      recoverySecret.destroy();
+      final syncEngine = SyncEngine(
+        serverConnection: serverConnection,
+        localDatabase: LocalDatabase.openInMemory(),
+      );
+      addTearDown(syncEngine.dispose);
+      var strip = false;
+      final controller = FilesController(
+        serverConnection: serverConnection,
+        vaultKeyStore: vaultKeyStore,
+        syncEngine: syncEngine,
+        uploadPreparer: PhotoMetadataUploadSourcePreparer(enabled: () => strip),
+      );
+      addTearDown(controller.dispose);
+
+      final tempDir = await Directory.systemTemp.createTemp(
+        'homebox_files_test_',
+      );
+      addTearDown(() => tempDir.delete(recursive: true));
+      final photo = await File('test/fixtures/photo_with_metadata.jpg')
+          .copy('${tempDir.path}/IMG_20261115_102030.jpg');
+      final original = await photo.readAsBytes();
+      final cleaned = stripPhotoMetadata(original)!;
+
+      // Turned off: stored exactly as selected.
+      final asIs = await controller.uploadFiles([photo.path]);
+      expect(asIs.succeeded, 1, reason: controller.errorMessage);
+      expect(asIs.cleanedPaths, isEmpty);
+
+      // Turned on: the new version is the cleaned copy, the local file stays.
+      strip = true;
+      final entry = controller.entries.single;
+      final replaced = await controller.replaceFileContentWithResult(
+        entry,
+        photo.path,
+      );
+      expect(replaced.failed, 0, reason: controller.errorMessage);
+      expect(replaced.cleanedPaths, {photo.path});
+      expect(await photo.readAsBytes(), original);
+      final current = controller.entries.single;
+      expect(current.metadata.plaintextSize, cleaned.length);
+      final downloaded = '${tempDir.path}/downloaded.jpg';
+      expect(await controller.downloadFile(current, downloaded), isTrue);
+      expect(await File(downloaded).readAsBytes(), cleaned);
+
+      // Restoring the old version re-uploads it byte for byte, even with
+      // cleaning on: it is the user's own history, not a new photo.
+      final versions = (await controller.fileVersions(current))!;
+      expect(
+        await controller.restoreFileVersion(current, versions.last),
+        isTrue,
+        reason: controller.errorMessage,
+      );
+      final restored = '${tempDir.path}/restored.jpg';
+      expect(
+        await controller.downloadFile(controller.entries.single, restored),
+        isTrue,
+      );
+      expect(await File(restored).readAsBytes(), original);
+
+      // A new upload with cleaning on reports the path as cleaned.
+      final second = await photo.copy('${tempDir.path}/IMG_2.jpg');
+      final batch = await controller.uploadFiles([second.path]);
+      expect(batch.succeeded, 1, reason: controller.errorMessage);
+      expect(batch.cleanedPaths, {second.path});
+    },
+  );
 
   test(
     'restoreFromTrash brings back a file together with its deleted folder',

@@ -620,6 +620,9 @@ final class _FilesSectionState extends State<_FilesSection> {
       fileNames: names,
     );
     for (final path in result.successfulPaths) {
+      // A cleaned photo differs from its source; the sync folder receives
+      // the stored version from the server instead.
+      if (result.cleanedPaths.contains(path)) continue;
       await _copyUploadedFileToSyncFolder(
         path,
         relativePath,
@@ -819,6 +822,8 @@ final class _FilesSectionState extends State<_FilesSection> {
       succeeded += result.succeeded;
       failed += result.failed;
       for (final path in result.successfulPaths) {
+        // See _uploadIntoFolder: a cleaned photo is not its own mirror.
+        if (result.cleanedPaths.contains(path)) continue;
         if (!await _copyUploadedFileToSyncFolder(
           path,
           syncFolderRelativePath,
@@ -829,8 +834,10 @@ final class _FilesSectionState extends State<_FilesSection> {
       }
     }
     for (final (entry, path) in toReplace) {
-      if (await controller.replaceFileContent(entry, path)) {
+      final result = await controller.replaceFileContentWithResult(entry, path);
+      if (result.failed == 0) {
         succeeded++;
+        if (result.cleanedPaths.contains(path)) continue;
         if (!await _copyUploadedFileToSyncFolder(
           path,
           syncFolderRelativePath,

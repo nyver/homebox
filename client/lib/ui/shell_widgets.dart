@@ -684,6 +684,7 @@ class _SectionContent extends StatelessWidget {
     required this.themeController,
     required this.appLock,
     required this.onSetAppLockEnabled,
+    required this.uploadPrivacy,
     required this.onPullToRefresh,
     required this.onRefresh,
     required this.onOpenSettings,
@@ -723,6 +724,7 @@ class _SectionContent extends StatelessWidget {
   /// Null where biometric app lock is unavailable.
   final AppLockPreferences? appLock;
   final Future<void> Function(bool enabled) onSetAppLockEnabled;
+  final UploadPrivacyPreferences uploadPrivacy;
   final Future<void> Function()? onPullToRefresh;
   final Future<void> Function() onRefresh;
   final VoidCallback onOpenSettings;
@@ -795,6 +797,7 @@ class _SectionContent extends StatelessWidget {
       themeController: themeController,
       appLock: appLock,
       onSetAppLockEnabled: onSetAppLockEnabled,
+      uploadPrivacy: uploadPrivacy,
     ),
   };
 }
