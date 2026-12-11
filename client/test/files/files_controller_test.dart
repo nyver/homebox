@@ -38,6 +38,23 @@ final class _FakeServer {
       {}; // by nodeId, newest first
   final Map<String, Uint8List> _blobs = {}; // by immutable fileVersionId
   String? _registeredDeviceId;
+  String? failUploadAt;
+  int nodeCreateCount = 0;
+  int uploadCreateCount = 0;
+  String? returnPendingVersionForNode;
+
+  bool _failUpload(HttpRequest request, String point) {
+    if (failUploadAt != point) return false;
+    failUploadAt = null;
+    _writeJson(request, 503, {
+      'error': {
+        'code': 'UNAVAILABLE',
+        'message': 'Simulated interrupted upload',
+        'requestId': 'req',
+      },
+    });
+    return true;
+  }
 
   Future<HttpServer> start() => startFixtureServer(_handle);
 
@@ -76,6 +93,7 @@ final class _FakeServer {
         'refreshTokenExpiresAt': '2026-02-01T00:00:00Z',
       });
     } else if (method == 'POST' && path == '/api/v1/nodes') {
+      nodeCreateCount++;
       final body = jsonDecode(
         await utf8.decoder.bind(request).join(),
       ) as Map<String, dynamic>;
@@ -93,6 +111,7 @@ final class _FakeServer {
         'deletedAt': null,
       };
       _nodes[id] = node;
+      if (_failUpload(request, 'after-node-create')) return;
       _writeJson(request, 201, node);
     } else if (method == 'GET' && path == '/api/v1/nodes/children') {
       final parentId = request.uri.queryParameters['parentId'];
@@ -176,6 +195,22 @@ final class _FakeServer {
     } else if (method == 'GET' && path.startsWith('/api/v1/nodes/')) {
       final id = path.substring('/api/v1/nodes/'.length);
       final node = _nodes[id];
+      if (returnPendingVersionForNode == id &&
+          node?['currentVersionId'] != null) {
+        returnPendingVersionForNode = null;
+        // Model a GET racing with an earlier completion: the next attempt
+        // starts against the old revision, then loses the completion race.
+        _writeJson(request, 200, {
+          ...node!,
+          'currentVersionId': null,
+          'revision': 1,
+        });
+        return;
+      }
+      if (node?['currentVersionId'] != null &&
+          _failUpload(request, 'after-complete-get')) {
+        return;
+      }
       if (node == null) {
         _writeJson(request, 404, {
           'error': {
@@ -194,6 +229,8 @@ final class _FakeServer {
       node['revision'] = (node['revision'] as int) + 1;
       _writeJson(request, 200, node);
     } else if (method == 'POST' && path == '/api/v1/uploads') {
+      uploadCreateCount++;
+      if (_failUpload(request, 'upload-create')) return;
       final body = jsonDecode(
         await utf8.decoder.bind(request).join(),
       ) as Map<String, dynamic>;
@@ -209,6 +246,7 @@ final class _FakeServer {
         'receivedChunks': <int>[],
       });
     } else if (method == 'PUT' && path.contains('/chunks/')) {
+      if (_failUpload(request, 'chunk')) return;
       final segments = request.uri.pathSegments;
       final uploadId = segments[segments.length - 3];
       final chunkNo = int.parse(segments.last);
@@ -216,6 +254,7 @@ final class _FakeServer {
       request.response.statusCode = 204;
       await request.response.close();
     } else if (method == 'POST' && path.endsWith('/complete')) {
+      if (_failUpload(request, 'before-complete')) return;
       final uploadId =
           request.uri.pathSegments[request.uri.pathSegments.length - 2];
       final body = jsonDecode(
@@ -259,6 +298,11 @@ final class _FakeServer {
       node['metadataKeyVersion'] = session['metadataKeyVersion'];
       node['revision'] = newRevision;
       node['updatedAt'] = DateTime.now().toUtc().toIso8601String();
+      if (_failUpload(request, 'late-complete')) {
+        returnPendingVersionForNode = nodeId;
+        return;
+      }
+      if (_failUpload(request, 'after-complete')) return;
       _writeJson(request, 200, {
         'blobId': session['blobId'],
         'fileVersionId': fileVersionId,
@@ -351,6 +395,128 @@ Future<ServerConnectionController> _connectedAndSignedIn(
 }
 
 void main() {
+  for (final failure in [
+    'after-node-create',
+    'upload-create',
+    'chunk',
+    'before-complete',
+    'after-complete',
+    'after-complete-get',
+    'late-complete',
+    'changed-destination',
+    'deleted-destination',
+  ]) {
+    test(
+      'retry after $failure reuses the original file without duplicates',
+      () async {
+        final fakeServer = _FakeServer();
+        final httpServer = await fakeServer.start();
+        addTearDown(() => httpServer.close(force: true));
+        final connection = await _connectedAndSignedIn(httpServer);
+        addTearDown(connection.dispose);
+        final vault = VaultKeyStore(MemoryVaultKeyStorage());
+        (await vault.createVault(userId: _FakeServer.userId)).destroy();
+        final engine = SyncEngine(
+          serverConnection: connection,
+          localDatabase: LocalDatabase.openInMemory(),
+        );
+        addTearDown(engine.dispose);
+        final files = FilesController(
+          serverConnection: connection,
+          vaultKeyStore: vault,
+          syncEngine: engine,
+        );
+        addTearDown(files.dispose);
+        final dir = await Directory.systemTemp.createTemp('homebox_retry_');
+        addTearDown(() => dir.delete(recursive: true));
+        final source = File('${dir.path}/source.txt');
+        await source.writeAsString('original content');
+        final good = File('${dir.path}/good.txt');
+        await good.writeAsString('already uploaded');
+
+        fakeServer.failUploadAt = failure.endsWith('-destination')
+            ? 'chunk'
+            : failure;
+        final result = await files.uploadFiles(
+          [source.path, good.path],
+          fileNames: {source.path: 'renamed.txt'},
+        );
+        expect(result.succeeded, 1);
+        expect(result.failed, 1);
+        final originalIds = fakeServer._nodes.keys.toSet();
+        var record = files.transfers.first;
+        expect(record.canRetry, isTrue);
+
+        if (failure.endsWith('-destination')) {
+          final node = fakeServer._nodes.values.singleWhere(
+            (node) => node['currentVersionId'] == null,
+          );
+          node['revision'] = (node['revision'] as int) + 1;
+          if (failure == 'deleted-destination') {
+            node['deletedAt'] = DateTime.now().toUtc().toIso8601String();
+          }
+          final snapshot = Map<String, dynamic>.of(node);
+          final uploadCount = fakeServer.uploadCreateCount;
+          await files.retryTransfer(record);
+          expect(files.transfers.first.state, TransferState.failed);
+          expect(fakeServer._nodes.keys.toSet(), originalIds);
+          expect(
+            node,
+            snapshot,
+            reason: 'retry must preserve concurrent changes',
+          );
+          expect(fakeServer.uploadCreateCount, uploadCount);
+          return;
+        }
+
+        if (failure == 'chunk' || failure == 'late-complete') {
+          // A retry can itself fail. Its next retry must retain the same node.
+          if (failure == 'chunk') fakeServer.failUploadAt = 'chunk';
+          await files.retryTransfer(record);
+          expect(files.transfers.first.state, TransferState.failed);
+          expect(fakeServer._nodes.keys.toSet(), originalIds);
+          record = files.transfers.first;
+        }
+
+        // Repeated clicks must schedule only one retry, and a partial batch
+        // must not send its successful files again.
+        await Future.wait([
+          files.retryTransfer(record),
+          files.retryTransfer(record),
+        ]);
+        expect(
+          files.transfers.first.state,
+          TransferState.succeeded,
+          reason: files.errorMessage,
+        );
+        expect(fakeServer._nodes.keys.toSet(), originalIds);
+        expect(fakeServer.nodeCreateCount, 2);
+        expect(files.entries.map((entry) => entry.name).toList()..sort(), [
+          'good.txt',
+          'renamed.txt',
+        ]);
+        final uploaded = files.entries.firstWhere(
+          (entry) => entry.name == 'renamed.txt',
+        );
+        expect(fakeServer._fileVersions[uploaded.node.id], hasLength(1));
+        if (failure == 'after-complete' || failure == 'after-complete-get') {
+          expect(
+            fakeServer.uploadCreateCount,
+            2,
+            reason: 'a confirmed committed version must not be uploaded again',
+          );
+        }
+        final destination = '${dir.path}/downloaded.txt';
+        expect(
+          await files.downloadFile(uploaded, destination),
+          isTrue,
+          reason: files.errorMessage,
+        );
+        expect(await File(destination).readAsString(), 'original content');
+      },
+    );
+  }
+
   test('createFolder fails clearly before a server connection, sign-in, and vault exist', () async {
     final serverConnection = ServerConnectionController(
       deviceIdentityStore: DeviceIdentityStore(MemoryDevicePrivateKeyStorage()),

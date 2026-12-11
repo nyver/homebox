@@ -210,6 +210,21 @@ final class _Breadcrumb {
   final String name;
 }
 
+/// Retained by a transfer's retry callback, including when a response is lost.
+/// Contains identifiers and ciphertext only; encryption keys are never retained.
+final class _NewFileUpload {
+  _NewFileUpload({required this.userId, required this.serverFingerprint});
+
+  final String userId;
+  final String? serverFingerprint;
+  final String nodeId = generateUuidV4();
+  bool createAttempted = false;
+  Uint8List? creationMetadata;
+  int? revision;
+  // An earlier timed-out completion may commit after a later attempt starts.
+  final Set<String> versionIds = {};
+}
+
 /// One operation's connection and keys. Every caller of
 /// [FilesController._requireContext] disposes it when done, so the Vault
 /// Key and folder keys it unwrapped are erased.
@@ -1071,8 +1086,10 @@ final class FilesController extends ChangeNotifier {
   Future<FileUploadBatchResult> _uploadInto(
     List<String> localPaths,
     String? targetParentId,
-    Map<String, String> fileNames,
-  ) async {
+    Map<String, String> fileNames, {
+    Map<String, _NewFileUpload>? attempts,
+  }) async {
+    final pendingUploads = attempts ?? <String, _NewFileUpload>{};
     final uniquePaths = <String>[];
     final seen = <String>{};
     for (final path in localPaths) {
@@ -1086,7 +1103,12 @@ final class FilesController extends ChangeNotifier {
       FileTransferDirection.upload,
       () async {
         _errorMessage = null;
-        return _uploadBatch(uniquePaths, targetParentId, fileNames);
+        return _uploadBatch(
+          uniquePaths,
+          targetParentId,
+          fileNames,
+          pendingUploads,
+        );
       },
       label: uniquePaths.length == 1
           ? fileNames[first] ?? basenameOfLocalPath(first)
@@ -1101,7 +1123,12 @@ final class FilesController extends ChangeNotifier {
           for (final path in uniquePaths)
             if (!done.contains(path)) path,
         ];
-        return () => _uploadInto(remaining, targetParentId, fileNames);
+        return () => _uploadInto(
+          remaining,
+          targetParentId,
+          fileNames,
+          attempts: pendingUploads,
+        );
       },
     );
   }
@@ -1110,6 +1137,7 @@ final class FilesController extends ChangeNotifier {
     List<String> uniquePaths,
     String? targetParentId,
     Map<String, String> fileNames,
+    Map<String, _NewFileUpload> attempts,
   ) async {
     var succeeded = 0;
     var failed = 0;
@@ -1128,14 +1156,34 @@ final class FilesController extends ChangeNotifier {
           break;
         }
         try {
+          final path = uniquePaths[index];
+          final attempt = attempts.putIfAbsent(
+            path,
+            () => _NewFileUpload(
+              userId: ctx.userId,
+              serverFingerprint: _serverConnection.server?.fingerprint,
+            ),
+          );
+          if (attempt.userId != ctx.userId ||
+              attempt.serverFingerprint !=
+                  _serverConnection.server?.fingerprint) {
+            throw StateError(
+              UserText.of(
+                en: 'Sign in to the original account and server to retry this upload.',
+                ru: 'Для повтора отправки войдите в исходную учётную запись на исходном сервере.',
+              ),
+            );
+          }
           final cleaned = await _uploadFileToParent(
-            localPath: uniquePaths[index],
-            fileName: fileNames[uniquePaths[index]],
+            localPath: path,
+            fileName: fileNames[path],
+            attempt: attempt,
             ctx: ctx,
             parentId: targetParentId,
             onProgress: (progress) =>
                 _setProgress((index + progress) / uniquePaths.length),
           );
+          attempts.remove(path);
           succeeded++;
           successfulPaths.add(uniquePaths[index]);
           if (cleaned) cleanedPaths.add(uniquePaths[index]);
@@ -1276,6 +1324,7 @@ final class FilesController extends ChangeNotifier {
   Future<void> retryTransfer(TransferRecord record) async {
     final retry = record._retry;
     if (retry == null || !record.canRetry) return;
+    record._retry = null;
     _transfers.remove(record);
     if (!_disposed) notifyListeners();
     await retry();
@@ -1308,6 +1357,7 @@ final class FilesController extends ChangeNotifier {
   /// cleaned copy rather than [localPath] itself (see [_uploadPreparer]).
   Future<bool> _uploadFileToParent({
     required String localPath,
+    required _NewFileUpload attempt,
     String? fileName,
     required _UploadContext ctx,
     required String? parentId,
@@ -1329,6 +1379,7 @@ final class FilesController extends ChangeNotifier {
         fileName: fileName ?? basenameOfLocalPath(localPath),
         ctx: ctx,
         parentId: parentId,
+        attempt: attempt,
         onProgress: onProgress,
       );
       return prepared.isCopy;
@@ -1339,11 +1390,46 @@ final class FilesController extends ChangeNotifier {
 
   Future<void> _uploadPreparedFileToParent({
     required File file,
+    required _NewFileUpload attempt,
     required String fileName,
     required _UploadContext ctx,
     required String? parentId,
     required void Function(double progress) onProgress,
   }) async {
+    transport.NodeInfo? createdNode;
+    if (attempt.createAttempted) {
+      try {
+        createdNode = await ctx.api.getNode(ctx.accessToken, attempt.nodeId);
+      } on transport.HomeBoxApiException catch (e) {
+        if (e.statusCode != 404 || attempt.revision != null) rethrow;
+        // Creation may have failed before the server stored the node. Keep
+        // the same ID so a delayed creation cannot produce a duplicate.
+      }
+      if (createdNode != null) {
+        if (!createdNode.isDeleted &&
+            attempt.versionIds.contains(createdNode.currentVersionId)) {
+          // Completion succeeded but its response (or the final GET) was lost.
+          _upsertFromServer(createdNode);
+          return;
+        }
+        if (createdNode.isDeleted ||
+            createdNode.parentId != parentId ||
+            createdNode.currentVersionId != null ||
+            (attempt.revision != null
+                ? createdNode.revision != attempt.revision
+                : !listEquals(
+                    createdNode.metadataCiphertext,
+                    attempt.creationMetadata,
+                  ))) {
+          throw StateError(
+            UserText.of(
+              en: 'The upload destination changed. Refresh the folder before uploading again.',
+              ru: 'Файл на сервере изменился. Обновите папку перед новой отправкой.',
+            ),
+          );
+        }
+      }
+    }
     final plaintextLength = await file.length();
     if (plaintextLength > homeBoxMaxPlaintextFileSize) {
       throw FormatException(
@@ -1355,7 +1441,7 @@ final class FilesController extends ChangeNotifier {
     }
     final plaintextHash = await plaintextFileSha256(file);
 
-    final nodeId = generateUuidV4();
+    final nodeId = attempt.nodeId;
     final nodeIdBytes = uuidStringToBytes(nodeId);
     final key = await ctx.keyForNewChild(parentId);
     final metadataEnvelope = await _metadataCipher.encrypt(
@@ -1372,16 +1458,21 @@ final class FilesController extends ChangeNotifier {
       nodeId: nodeIdBytes,
     );
     final metadataCiphertext = metadataEnvelope.encode();
-    final createdNode = await ctx.api.createNode(
-      ctx.accessToken,
-      id: nodeId,
-      operationId: generateUuidV4(),
-      parentId: parentId,
-      nodeType: 'FILE',
-      metadataCiphertext: metadataCiphertext,
-      metadataKeyVersion: key.version,
-      metadataKeyScopeId: key.scopeId,
-    );
+    if (createdNode == null) {
+      attempt.createAttempted = true;
+      attempt.creationMetadata = metadataCiphertext;
+      createdNode = await ctx.api.createNode(
+        ctx.accessToken,
+        id: nodeId,
+        operationId: generateUuidV4(),
+        parentId: parentId,
+        nodeType: 'FILE',
+        metadataCiphertext: metadataCiphertext,
+        metadataKeyVersion: key.version,
+        metadataKeyScopeId: key.scopeId,
+      );
+    }
+    attempt.revision = createdNode.revision;
     _upsertFromServer(createdNode);
 
     final transport.NodeInfo updatedNode;
@@ -1396,12 +1487,18 @@ final class FilesController extends ChangeNotifier {
         plaintextLength: plaintextLength,
         expectedPlaintextSha256: plaintextHash,
         metadataCiphertext: metadataCiphertext,
+        onVersionCreated: attempt.versionIds.add,
         onProgress: onProgress,
       );
     } on TransferCancelledException {
       // The user stopped it: remove the node created for it, so no empty
       // file is left behind (in the folder or in Trash).
-      await _discardNewNode(ctx, createdNode);
+      if (await _discardNewNode(ctx, createdNode)) {
+        attempt
+          ..createAttempted = false
+          ..revision = null
+          ..versionIds.clear();
+      }
       rethrow;
     }
     _upsertFromServer(updatedNode);
@@ -1409,8 +1506,9 @@ final class FilesController extends ChangeNotifier {
 
   /// Best-effort removal of a just-created node whose content was never
   /// uploaded. If the server cannot be reached, the empty node stays and
-  /// can be deleted by hand like any other item.
-  Future<void> _discardNewNode(
+  /// a retry reuses it; it can also be deleted by hand like any other item.
+  /// Returns true only after both the server and local cache are cleaned up.
+  Future<bool> _discardNewNode(
     _UploadContext ctx,
     transport.NodeInfo node,
   ) async {
@@ -1423,8 +1521,10 @@ final class FilesController extends ChangeNotifier {
       );
       await ctx.api.purgeTrashEntry(ctx.accessToken, node.id);
       _forgetSubtree(node.id);
+      return true;
     } catch (_) {
       // See the doc comment.
+      return false;
     }
   }
 

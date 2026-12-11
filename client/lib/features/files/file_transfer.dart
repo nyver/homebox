@@ -518,6 +518,8 @@ Future<transport.NodeInfo> uploadFileVersion({
 /// changed between passes, rather than publishing incorrect integrity
 /// metadata. At most one plaintext chunk and one ciphertext frame are held in
 /// memory.
+/// [onVersionCreated] records the fresh version ID before any network request,
+/// allowing a caller to recognize completion after losing the response.
 Future<transport.NodeInfo> uploadFilePathVersion({
   required transport.HomeBoxApiClient api,
   required String accessToken,
@@ -529,6 +531,7 @@ Future<transport.NodeInfo> uploadFilePathVersion({
   required String expectedPlaintextSha256,
   required Uint8List metadataCiphertext,
   void Function(double progress)? onProgress,
+  void Function(String versionId)? onVersionCreated,
 }) async {
   if (plaintextLength < 0 || plaintextLength > homeBoxMaxPlaintextFileSize) {
     throw FormatException(
@@ -541,6 +544,7 @@ Future<transport.NodeInfo> uploadFilePathVersion({
   final fileCipher = E2eeFileCipher();
   final keyEnvelopeCipher = KeyEnvelopeCipher();
   final fileVersionId = generateUuidV4();
+  onVersionCreated?.call(fileVersionId);
   final blobId = generateUuidV4();
   final fileVersionIdBytes = uuidStringToBytes(fileVersionId);
   final totalChunks = plaintextLength == 0

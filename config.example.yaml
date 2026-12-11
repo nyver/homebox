@@ -97,6 +97,8 @@ security:
     protocol_version: 1
 
 uploads:
+  # Retrying a failed client transfer reuses its file node and recognizes a
+  # completed version after a lost response; no server-side option is needed.
   # Mobile clients can select several files in one Upload files action. They
   # encrypt and transfer those files sequentially; this needs no server-side
   # batch-upload setting.
